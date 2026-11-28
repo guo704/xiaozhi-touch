@@ -1,0 +1,49 @@
+name: build-xiaozhi-touch
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    container: espressif/idf:v5.4.2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 下载官方 xiaozhi-esp32 v2.1.0
+        run: |
+          curl -sSL -o src.tgz https://codeload.github.com/78/xiaozhi-esp32/tar.gz/refs/tags/v2.1.0
+          mkdir -p src
+          tar xzf src.tgz -C src --strip-components=1
+
+      - name: 打补丁（触摸按钮）
+        run: python3 patch.py src
+
+      - name: 编译 esp32s3
+        run: |
+          . $IDF_PATH/export.sh
+          cd src
+          idf.py set-target esp32s3
+          echo "CONFIG_BOARD_TYPE_QUANDONG_S3_DEV=y" >> sdkconfig
+          idf.py -DBOARD_NAME=quandong-s3-dev -DBOARD_TYPE=quandong-s3-dev build
+          idf.py merge-bin
+          ls -l build/merged-binary.bin
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaozhi-touch-fw
+          path: src/build/merged-binary.bin
+          if-no-files-found: error
+
+      - name: 发布到 Release（方便树莓派直接下载）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fw-latest
+          name: fw-latest
+          files: src/build/merged-binary.bin
