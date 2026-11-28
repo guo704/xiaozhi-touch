@@ -1,0 +1,78 @@
+name: build-xiaozhi-touch
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    container: espressif/idf:v5.4.2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 下载官方 xiaozhi-esp32 v2.1.0
+        run: |
+          curl -sSL -o src.tgz https://codeload.github.com/78/xiaozhi-esp32/tar.gz/refs/tags/v2.1.0
+          mkdir -p src
+          tar xzf src.tgz -C src --strip-components=1
+
+      - name: 打补丁（触摸按钮）
+        run: python3 patch.py src
+
+      - name: 编译 esp32s3
+        run: |
+          . $IDF_PATH/export.sh
+          cd src
+          idf.py set-target esp32s3 > /tmp/settarget.log 2>&1 || { tail -30 /tmp/settarget.log; exit 1; }
+          # 关键：先清掉 set-target 生成的默认 BOARD_TYPE 行（choice 单选，多行 =y 会冲突）
+          sed -i '/^CONFIG_BOARD_TYPE_/d' sdkconfig
+          echo "CONFIG_BOARD_TYPE_QUANDONG_S3_DEV=y" >> sdkconfig
+          echo "===== 编译前 sdkconfig 板型 ====="
+          grep -E "^CONFIG_BOARD_TYPE_" sdkconfig || true
+          set +e
+          idf.py build > /tmp/build.log 2>&1
+          RC=$?
+          set -e
+          echo "idf.py build rc=$RC"
+          if [ $RC -ne 0 ]; then
+            echo "=========== 编译错误（grep） ==========="
+            grep -n -iE "error:|fatal error|undefined reference|No such file or directory|error #" /tmp/build.log | head -60
+            echo "=========== 日志最后 100 行 ==========="
+            tail -100 /tmp/build.log
+            echo "::error::BUILD FAILED rc=$RC"
+            grep -iE "error:|fatal error|undefined reference|No such file or directory" /tmp/build.log | head -20 | while IFS= read -r l; do echo "::error::$l"; done
+            exit 1
+          fi
+          idf.py merge-bin
+          echo "===== 实际选中的板型 ====="
+          grep -E "^CONFIG_BOARD_TYPE_.*=y" sdkconfig || true
+          ls -l build/merged-binary.bin
+
+      - name: 上传编译日志（无论成败）
+        if: always()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: buildlog
+          name: buildlog
+          files: |
+            /tmp/build.log
+            /tmp/settarget.log
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaozhi-touch-fw
+          path: src/build/merged-binary.bin
+          if-no-files-found: error
+
+      - name: 发布到 Release（方便树莓派直接下载）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fw-latest
+          name: fw-latest
+          files: src/build/merged-binary.bin
