@@ -1,0 +1,505 @@
+// Pico 修改版：在原 LCDWiki quandong-s3-dev 板子上加入 FT6336G 电容触摸
+// 屏幕上只放一个按钮：打断小智说话 / 停止聆听 -> 回到待命(idle)。
+// 开始说话走语音唤醒词「你好小智」或 BOOT 键，不再用屏幕按钮。
+// 触摸映射已实测定死（不需要标定）：屏幕x = 319 - 原始y，屏幕y = 原始x
+// BOOT 键改为电源键：短按=屏幕亮/灭，长按 3 秒=关机（深度睡眠），关机后按一下=开机
+// 触摸引脚来自 LCDWiki 官方 wiki（E32C28P/E32N28P 引脚表）：
+//   TP SDA=IO16  TP SCL=IO15   TP RST=IO18   TP INT=IO17
+//   注意：TP 的 I2C 与音频 ES8311 共用同一路总线（IO15/IO16），所以直接复用 codec_i2c_bus_
+
+#include "wifi_board.h"
+#include "codecs/es8311_audio_codec.h"
+#include "display/lcd_display.h"
+#include "esp_lcd_ili9341.h"
+#include "application.h"
+#include "button.h"
+#include "config.h"
+#include "i2c_device.h"
+#include "led/single_led.h"
+
+#include <cstdio>
+#include <esp_log.h>
+#include <esp_lcd_panel_vendor.h>
+#include <esp_lcd_touch_ft5x06.h>
+#include <esp_lvgl_port.h>
+#include <esp_timer.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <driver/i2c_master.h>
+#include <driver/spi_common.h>
+#include <wifi_station.h>
+#include <nvs.h>
+#include <nvs_flash.h>
+#include <cmath>
+
+#define TAG "QuandongS3DevBoard"
+
+// 图标（FontAwesome 4 码位）：U+F130 麦克风 / U+F04D 停止
+#define TOUCH_ICON_TALK "\xEF\x84\xB0"
+#define TOUCH_ICON_STOP "\xEF\x81\x93"
+
+// 逻辑屏幕尺寸（横屏）
+#define SCR_W 320
+#define SCR_H 240
+
+// Init ili9341 by custom cmd
+static const ili9341_lcd_init_cmd_t vendor_specific_init[] = {
+    {0xCF, (uint8_t []){0x00, 0xC1, 0x30}, 3, 0},
+    {0xED, (uint8_t []){0x64, 0x03,0x12,0x81}, 4, 0},
+    {0xE8, (uint8_t []){0x85,0x00,0x78}, 3, 0},
+    {0xCB, (uint8_t []){0x39,0x2C,0x00,0x34,0x02}, 5, 0},
+    {0xF7, (uint8_t []){0x20}, 1, 0},
+    {0xEA, (uint8_t []){0x00,0x00}, 2, 0},
+    {0xC0, (uint8_t []){0x13}, 1, 0},
+    {0xC1, (uint8_t []){0x13}, 1, 0},
+    {0xC5, (uint8_t []){0x22,0x35}, 2, 0},
+    {0xC7, (uint8_t []){0xBD}, 1, 0},
+    {0, (uint8_t []){0}, 0x11, 0},
+    {0x36, (uint8_t []){0x08}, 1, 0},
+    {0xB6, (uint8_t []){0x0A,0xA2}, 2, 0},
+    {0x3A, (uint8_t []){0x55}, 1, 0},
+    {0xF6, (uint8_t []){0x01,0x30}, 2, 0},
+    {0xB1, (uint8_t []){0x00,0x1B}, 2, 0},
+    {0xF2, (uint8_t []){0x00}, 1, 0},
+    {0x26, (uint8_t []){0x01}, 1, 0},
+    {0xE0, (uint8_t []){0x0F, 0x35, 0x31, 0x0B, 0x0E, 0x06, 0x49, 0xA7, 0x33, 0x07, 0x0F, 0x03, 0x0C, 0x0A, 0x00}, 15, 0},
+    {0xE1, (uint8_t []){0x00, 0x0A, 0x0F, 0x04, 0x11, 0x08, 0x36, 0x58, 0x4D, 0x07, 0x10, 0x0C, 0x32, 0x34, 0x0F}, 15, 0},
+
+    {0, (uint8_t []){0}, 0x11, 0},
+    {0, (uint8_t []){0}, 0x29, 0},
+};
+
+class QuandongS3DevBoard : public WifiBoard {
+private:
+    i2c_master_bus_handle_t codec_i2c_bus_;
+    Button boot_button_;
+    LcdDisplay* display_;
+
+    // ===== Pico 新增：触摸 =====
+    esp_lcd_touch_handle_t tp_ = nullptr;
+    lv_obj_t* btn_stop_ = nullptr;        // 唯一的屏幕按钮：打断 / 待命
+    esp_timer_handle_t ui_timer_ = nullptr;
+    // ===== Pico 诊断：触摸坐标可视化 =====
+    lv_indev_t* touch_indev_ = nullptr;
+    lv_obj_t* diag_label_ = nullptr;
+    lv_obj_t* diag_cursor_ = nullptr;
+    uint16_t dbg_raw_x_ = 0;
+    uint16_t dbg_raw_y_ = 0;
+    bool tp_prev_pressed_ = false;
+    bool want_idle_ = false;      // 按过按钮：一直推进到 idle 为止
+    bool screen_off_ = false;     // BOOT 短按：屏幕软关（只关背光）
+
+
+    void InitializeI2c() {
+        // Initialize I2C peripheral
+        i2c_master_bus_config_t i2c_bus_cfg = {
+            .i2c_port = I2C_NUM_0,
+            .sda_io_num = AUDIO_CODEC_I2C_SDA_PIN,
+            .scl_io_num = AUDIO_CODEC_I2C_SCL_PIN,
+            .clk_source = I2C_CLK_SRC_DEFAULT,
+            .glitch_ignore_cnt = 7,
+            .intr_priority = 0,
+            .trans_queue_depth = 0,
+            .flags = {
+                .enable_internal_pullup = 1,
+            },
+        };
+        ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &codec_i2c_bus_));
+    }
+
+    void InitializeSpi() {
+        spi_bus_config_t buscfg = {};
+        buscfg.mosi_io_num = DISPLAY_SPI_MOSI_PIN;
+        buscfg.miso_io_num = GPIO_NUM_NC;
+        buscfg.sclk_io_num = DISPLAY_SPI_SCK_PIN;
+        buscfg.quadwp_io_num = GPIO_NUM_NC;
+        buscfg.quadhd_io_num = GPIO_NUM_NC;
+        buscfg.max_transfer_sz = DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t);
+        ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
+    }
+
+    void InitializeButtons() {
+        // Pico: BOOT 键 = 电源键
+        //   短按 -> 屏幕亮/灭（开机状态下）；启动未联网时 -> 进配网
+        //   长按 3 秒 -> 关机（深度睡眠，按一下 BOOT 唤醒开机）
+        boot_button_.OnClick([this]() {
+            auto& app = Application::GetInstance();
+            // During startup (before connected), pressing BOOT button enters Wi-Fi config mode without reboot
+            if (app.GetDeviceState() == kDeviceStateStarting) {
+                EnterWifiConfigMode();
+                return;
+            }
+            ToggleScreen();
+        });
+        boot_button_.OnLongPress([this]() {
+            PowerOff();
+        });
+    }
+
+    // ===== Pico 新增：电源键 =====
+    void ToggleScreen() {
+        screen_off_ = !screen_off_;
+        GetBacklight()->SetBrightness(screen_off_ ? 0 : 100);
+        ESP_LOGI(TAG, "screen %s", screen_off_ ? "OFF" : "ON");
+    }
+
+    static void PowerOffTask(void* arg) {
+        static_cast<QuandongS3DevBoard*>(arg)->DoPowerOff();
+        vTaskDelete(NULL);
+    }
+
+    void PowerOff() {
+        if (xTaskCreate(PowerOffTask, "pwr_off", 4096, this, 5, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "power off task create failed");
+        }
+    }
+
+    void DoPowerOff() {
+        ESP_LOGI(TAG, "POWER OFF: deep sleep, wake by BOOT/GPIO%d low", (int)BOOT_BUTTON_GPIO);
+        // 1) 屏幕提示一下
+        {
+            DisplayLockGuard lock(static_cast<Display*>(display_));
+            if (diag_label_ != nullptr) {
+                lv_label_set_text(diag_label_, "关机中…");
+                lv_obj_center(diag_label_);
+            }
+        }
+        // 2) 关功放输出、灭灯、灭背光
+        auto* codec = GetAudioCodec();
+        if (codec != nullptr) {
+            codec->EnableOutput(false);
+        }
+        if (!screen_off_) {
+            GetBacklight()->SetBrightness(0);
+        }
+        static_cast<SingleLed*>(GetLed())->TurnOff();
+        vTaskDelay(pdMS_TO_TICKS(600));
+
+        // 3) 等按键松开（否则刚睡下就被自己按住的那一下唤醒）
+        for (int i = 0; i < 120 && gpio_get_level(BOOT_BUTTON_GPIO) == 0; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+
+        // 4) 唤醒源 = BOOT 键按下（低电平）
+        gpio_config_t io_conf = {};
+        io_conf.pin_bit_mask = (1ULL << BOOT_BUTTON_GPIO);
+        io_conf.mode = GPIO_MODE_INPUT;
+        io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
+        io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        io_conf.intr_type = GPIO_INTR_DISABLE;
+        gpio_config(&io_conf);
+        rtc_gpio_pullup_en(BOOT_BUTTON_GPIO);
+        esp_sleep_enable_ext1_wakeup(1ULL << BOOT_BUTTON_GPIO, ESP_EXT1_WAKEUP_ALL_LOW);
+        esp_deep_sleep_start();   // 不会返回
+    }
+
+    void InitializeIli9341Display() {
+        esp_lcd_panel_io_handle_t panel_io = nullptr;
+        esp_lcd_panel_handle_t panel = nullptr;
+
+
+        
+/********音频驱动低电平使能，需要加入以下使能引脚使用********/
+    #define OUTPUT_LOW_PIN GPIO_NUM_1  // 音频使能引脚
+    gpio_config_t io_conf = {};
+    io_conf.pin_bit_mask = (1ULL << OUTPUT_LOW_PIN);
+    io_conf.mode = GPIO_MODE_OUTPUT;
+    io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
+    io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    io_conf.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&io_conf);
+    gpio_set_level(OUTPUT_LOW_PIN, 0);  // 输出低电平
+
+
+
+        // 液晶屏控制IO初始化
+        ESP_LOGD(TAG, "Install panel IO");
+        esp_lcd_panel_io_spi_config_t io_config = {};
+        io_config.cs_gpio_num = DISPLAY_SPI_CS_PIN;
+        io_config.dc_gpio_num = DISPLAY_DC_PIN;
+        io_config.spi_mode = 0;
+        io_config.pclk_hz = 40 * 1000 * 1000;
+        io_config.trans_queue_depth = 10;
+        io_config.lcd_cmd_bits = 8;
+        io_config.lcd_param_bits = 8;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI2_HOST, &io_config, &panel_io));
+
+        // 初始化液晶屏驱动芯片
+        ESP_LOGD(TAG, "Install LCD driver");
+        const ili9341_vendor_config_t vendor_config = {
+            .init_cmds = &vendor_specific_init[0],
+            .init_cmds_size = sizeof(vendor_specific_init) / sizeof(ili9341_lcd_init_cmd_t),
+        };
+
+        esp_lcd_panel_dev_config_t panel_config = {};
+        panel_config.reset_gpio_num = GPIO_NUM_NC;
+        panel_config.flags.reset_active_high = 1;
+        panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
+        panel_config.bits_per_pixel = 16;
+        panel_config.vendor_config = (void *)&vendor_config;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_ili9341(panel_io, &panel_config, &panel));
+        
+        esp_lcd_panel_reset(panel);
+        esp_lcd_panel_init(panel);
+        esp_lcd_panel_invert_color(panel, true);
+        esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
+        esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        esp_lcd_panel_disp_on_off(panel, true);
+        display_ = new SpiLcdDisplay(panel_io, panel,
+                                    DISPLAY_HEIGHT,DISPLAY_WIDTH, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+    }
+
+    // ===== Pico 新增：触摸面板初始化（FT6336G，走 FT5x06 驱动）=====
+    void InitializeTouch() {
+        esp_lcd_panel_io_handle_t tp_io = nullptr;
+        esp_lcd_panel_io_i2c_config_t tp_io_cfg = ESP_LCD_TOUCH_IO_I2C_FT5x06_CONFIG();
+        tp_io_cfg.scl_speed_hz = 400 * 1000;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(codec_i2c_bus_, &tp_io_cfg, &tp_io));
+
+        esp_lcd_touch_config_t tp_cfg = {};
+        // 屏是横屏（逻辑 320x240）。这里让驱动原样输出物理坐标（flags 全关），
+        // 坐标映射完全由下面自己的 TouchInputReadCallback 做，避免驱动 swap/mirror 行为不可预测。
+        tp_cfg.x_max = DISPLAY_WIDTH;    // 240 物理短边
+        tp_cfg.y_max = DISPLAY_HEIGHT;   // 320 物理长边
+        tp_cfg.rst_gpio_num = TP_RST_GPIO;
+        tp_cfg.int_gpio_num = GPIO_NUM_NC;  // 不用 INT，LVGL 定时轮询读取，避免中断极性踩坑
+        tp_cfg.levels.reset = 0;
+        tp_cfg.levels.interrupt = 0;
+        tp_cfg.flags.swap_xy = 0;
+        tp_cfg.flags.mirror_x = 0;
+        tp_cfg.flags.mirror_y = 0;
+        ESP_ERROR_CHECK(esp_lcd_touch_new_i2c_ft5x06(tp_io, &tp_cfg, &tp_));
+
+        // Pico: 不用 lvgl_port_add_touch，自己注册 indev 以便完全控制坐标映射
+        DisplayLockGuard lock(static_cast<Display*>(display_));
+        touch_indev_ = lv_indev_create();
+        lv_indev_set_type(touch_indev_, LV_INDEV_TYPE_POINTER);
+        lv_indev_set_read_cb(touch_indev_, &QuandongS3DevBoard::TouchInputReadCallback);
+        lv_indev_set_user_data(touch_indev_, this);
+        ESP_LOGI(TAG, "Touch panel (FT6336G) initialized, custom indev registered");
+    }
+
+    // Pico: 自己读触摸做映射。物理面板 240x320 竖装，显示旋转成 320x240 横屏。
+    // 映射实测定死：屏幕x = 319 - 原始y，屏幕y = 原始x
+    static void TouchInputReadCallback(lv_indev_t* indev, lv_indev_data_t* data) {
+        auto* self = static_cast<QuandongS3DevBoard*>(lv_indev_get_user_data(indev));
+        if (self == nullptr || self->tp_ == nullptr) {
+            data->state = LV_INDEV_STATE_RELEASED;
+            return;
+        }
+        uint16_t rx = 0, ry = 0, strength = 0;
+        uint8_t cnt = 0;
+        esp_lcd_touch_read_data(self->tp_);
+        // 注意：本函数返回 bool（是否读到点），不是 esp_err_t！
+        bool touched = esp_lcd_touch_get_coordinates(self->tp_, &rx, &ry, &strength, &cnt, 1);
+        bool down = (touched && cnt > 0);
+        self->tp_prev_pressed_ = down;
+
+        if (down) {
+            self->dbg_raw_x_ = rx;
+            self->dbg_raw_y_ = ry;
+            // 本板实测几何（唯一解）：屏幕 x 由原始 y 反相得来，屏幕 y 直通原始 x
+            int sx = (int)((float)(SCR_W - 1) - (float)ry + 0.5f);
+            int sy = (int)((float)rx + 0.5f);
+            if (sx < 0) sx = 0;
+            if (sx > SCR_W - 1) sx = SCR_W - 1;
+            if (sy < 0) sy = 0;
+            if (sy > SCR_H - 1) sy = SCR_H - 1;
+            data->point.x = (int32_t)sx;
+            data->point.y = (int32_t)sy;
+            data->state = LV_INDEV_STATE_PRESSED;
+        } else {
+            data->state = LV_INDEV_STATE_RELEASED;
+        }
+    }
+
+    // ===== Pico 新增：屏幕上的圆形按钮 =====
+    lv_obj_t* CreateTouchButton(lv_obj_t* parent, const char* icon, lv_color_t color) {
+        lv_obj_t* btn = lv_button_create(parent);
+        lv_obj_set_size(btn, 60, 60);
+        lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(btn, color, 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_70, 0);
+        lv_obj_set_style_border_width(btn, 0, 0);
+        lv_obj_set_style_shadow_width(btn, 0, 0);
+        lv_obj_set_style_pad_all(btn, 0, 0);
+
+        lv_obj_t* label = lv_label_create(btn);
+        lv_label_set_text(label, icon);
+        lv_obj_set_style_text_font(label, display_->GetLargeIconFont(), 0);
+        lv_obj_set_style_text_color(label, lv_color_white(), 0);
+        lv_obj_center(label);
+        return btn;
+    }
+
+    // 唯一的屏幕按钮：说话中 -> 立刻打断；聆听中 -> 停止聆听。
+    // 两种情况最终都会回到 kDeviceStateIdle（待命）。
+    static void OnTouchStop(lv_event_t* e) {
+        auto* self = static_cast<QuandongS3DevBoard*>(lv_event_get_user_data(e));
+        auto& app = Application::GetInstance();
+        auto state = app.GetDeviceState();
+        if (state == kDeviceStateSpeaking) {
+            app.AbortSpeaking(kAbortReasonNone);
+            // 打断后服务端可能把状态切回 listening（自动/实时模式），
+            // 所以置个标志，由 300ms 定时器继续把状态推到 idle。
+            if (self != nullptr) {
+                self->want_idle_ = true;
+            }
+        } else if (state == kDeviceStateListening) {
+            app.StopListening();
+        }
+        // idle / connecting / activating 等情况无需动作
+    }
+
+    void CreateTouchUi() {
+        DisplayLockGuard lock(static_cast<Display*>(display_));
+        lv_obj_t* layer = lv_layer_top();
+        lv_obj_clear_flag(layer, LV_OBJ_FLAG_SCROLLABLE);
+        // Pico 诊断 UI：顶部实时显示坐标，另加一个跟随触摸的圆点
+        diag_label_ = lv_label_create(layer);
+        lv_label_set_text(diag_label_, "TP: --");
+        // 白底深色字：小屏上黄字在亮背景几乎看不见
+        lv_obj_set_style_text_color(diag_label_, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_color(diag_label_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(diag_label_, LV_OPA_COVER, 0);
+        lv_obj_set_style_pad_all(diag_label_, 4, 0);
+        lv_obj_set_style_radius(diag_label_, 6, 0);
+        // 用主题文本字体（puhui 20px），比 LVGL 默认 montserrat_14 清楚得多
+        lv_obj_set_style_text_font(diag_label_, display_->GetTextFont(), 0);
+        lv_obj_align(diag_label_, LV_ALIGN_TOP_LEFT, 4, 4);
+        lv_obj_clear_flag(diag_label_, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_indev_t* indev = touch_indev_;
+        if (indev != nullptr) {
+            diag_cursor_ = lv_obj_create(lv_layer_sys());
+            lv_obj_set_size(diag_cursor_, 22, 22);
+            lv_obj_set_style_radius(diag_cursor_, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(diag_cursor_, lv_color_hex(0xFF00FF), 0);
+            lv_obj_set_style_bg_opa(diag_cursor_, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(diag_cursor_, 2, 0);
+            lv_obj_set_style_border_color(diag_cursor_, lv_color_white(), 0);
+            lv_obj_clear_flag(diag_cursor_, LV_OBJ_FLAG_CLICKABLE);
+            lv_indev_set_cursor(indev, diag_cursor_);
+            ESP_LOGI(TAG, "indev found, touch cursor enabled");
+        } else {
+            ESP_LOGW(TAG, "NO LVGL indev found - touch never registered!");
+        }
+
+
+        // 屏幕右边缘只放一个按钮：打断 / 待命
+        btn_stop_ = CreateTouchButton(layer, TOUCH_ICON_STOP, lv_color_hex(0xC62828));
+        lv_obj_align(btn_stop_, LV_ALIGN_RIGHT_MID, -10, 0);
+        lv_obj_add_event_cb(btn_stop_, &QuandongS3DevBoard::OnTouchStop, LV_EVENT_CLICKED, this);
+
+        ESP_LOGI(TAG, "touch ok, builtin mapping (x<-319-rawY, y<-rawX), single stop button");
+    }
+
+    static void TouchUiTimerCb(void* arg) {
+        static_cast<QuandongS3DevBoard*>(arg)->RefreshTouchUi();
+    }
+
+    void RefreshTouchUi() {
+        auto state = Application::GetInstance().GetDeviceState();
+        bool listening = (state == kDeviceStateListening);
+        bool speaking = (state == kDeviceStateSpeaking);
+
+        DisplayLockGuard lock(static_cast<Display*>(display_));
+        // Pico 诊断：顶部实时显示「原始坐标 R」与「映射后坐标 S」
+        if (diag_label_ != nullptr) {
+            lv_point_t p = {0, 0};
+            if (touch_indev_ != nullptr) {
+                lv_indev_get_point(touch_indev_, &p);
+            }
+            char buf[32];
+            snprintf(buf, sizeof(buf), "R %u,%u\nS %d,%d",
+                     (unsigned)dbg_raw_x_, (unsigned)dbg_raw_y_, (int)p.x, (int)p.y);
+            lv_label_set_text(diag_label_, buf);
+        }
+        // 按过按钮后持续收尾：speaking 让步给 abort，listening 直接停，直到 idle
+        if (want_idle_) {
+            if (state == kDeviceStateListening) {
+                Application::GetInstance().StopListening();
+            } else if (state == kDeviceStateIdle) {
+                want_idle_ = false;
+            } else if (state != kDeviceStateSpeaking) {
+                want_idle_ = false;   // connecting / activating 等不强求
+            }
+        }
+
+        // 屏幕软关时，一旦有对话（说话/聆听）就自动亮屏
+        if (screen_off_ && state != kDeviceStateIdle) {
+            screen_off_ = false;
+            GetBacklight()->SetBrightness(100);
+        }
+
+        // 说话 / 聆听时高亮按钮，提示「现在按它可以打断」
+        if (btn_stop_ != nullptr) {
+            bool active = speaking || listening;
+            lv_obj_set_style_border_width(btn_stop_, active ? 4 : 0, 0);
+            lv_obj_set_style_border_color(btn_stop_, lv_color_white(), 0);
+            lv_obj_set_style_bg_opa(btn_stop_, active ? LV_OPA_COVER : LV_OPA_70, 0);
+        }
+    }
+
+    void StartTouchUiTimer() {
+        esp_timer_create_args_t args = {};
+        args.callback = &QuandongS3DevBoard::TouchUiTimerCb;
+        args.arg = this;
+        args.name = "touch_ui";
+        ESP_ERROR_CHECK(esp_timer_create(&args, &ui_timer_));
+        ESP_ERROR_CHECK(esp_timer_start_periodic(ui_timer_, 300 * 1000));
+    }
+
+public:
+QuandongS3DevBoard() : boot_button_(BOOT_BUTTON_GPIO, false, 3000) {
+        ESP_LOGI(TAG, "boot: sleep wakeup cause=%d", (int)esp_sleep_get_wakeup_cause());
+        InitializeI2c();
+        InitializeSpi();
+        InitializeIli9341Display();
+        InitializeTouch();       // Pico: 触摸
+        CreateTouchUi();         // Pico: 屏幕按钮
+        StartTouchUiTimer();     // Pico: 按钮状态高亮
+        InitializeButtons();
+        GetBacklight()->SetBrightness(100);
+    }
+
+    virtual AudioCodec* GetAudioCodec() override {
+        static Es8311AudioCodec audio_codec(
+            codec_i2c_bus_, 
+            I2C_NUM_0, 
+            AUDIO_INPUT_SAMPLE_RATE, 
+            AUDIO_OUTPUT_SAMPLE_RATE,
+            AUDIO_I2S_GPIO_MCLK, 
+            AUDIO_I2S_GPIO_BCLK, 
+            AUDIO_I2S_GPIO_WS, 
+            AUDIO_I2S_GPIO_DOUT, 
+            AUDIO_I2S_GPIO_DIN,
+            AUDIO_CODEC_PA_PIN, 
+            AUDIO_CODEC_ES8311_ADDR,
+            true,
+            true);
+        return &audio_codec;
+    }
+
+    virtual Display* GetDisplay() override {
+        return display_;
+    }
+    
+    // Pico: 板载 WS2812（IO42）作为状态指示灯
+    // SingleLed 会按 Application 的设备状态自动换色/闪烁：
+    //   启动·配网=蓝闪  连接=蓝常亮  聆听=红(说话时更亮)  说话=绿  升级=绿闪
+    virtual Led* GetLed() override {
+        static SingleLed led(BUILTIN_LED_GPIO);
+        return &led;
+    }
+
+    virtual Backlight* GetBacklight() override {
+        static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
+        return &backlight;
+    }
+};
+
+DECLARE_BOARD(QuandongS3DevBoard);
