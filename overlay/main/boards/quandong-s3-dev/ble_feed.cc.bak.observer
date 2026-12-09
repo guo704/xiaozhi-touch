@@ -1,0 +1,164 @@
+// BLE 投喂触发器实现（NimBLE observer）
+//
+// 设计要点：
+//   * 只开 observer 角色（CONFIG_BT_NIMBLE_ROLE_OBSERVER=y，别的角色全关），省 RAM/Flash
+//   * passive scan：不发 SCAN_REQ，省电，也避免被 micro:bit 反复唤醒
+//   * 在原始广播数据里做 "FISHFEED" 子串匹配（设备名/厂商数据两种形式都能命中）
+//   * 5 秒冷却：micro:bit 广播是 200ms 一次，不冷却会「发洪水」→ 内存爆掉重启
+//   * 回调里只调 FishtankFeed()（它内部只置标志位），绝不碰 LVGL / 音频
+
+#include "ble_feed.h"
+
+#include <cstring>
+
+#include <esp_log.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_hs.h"
+#include "host/util/util.h"
+
+#include "app_fishtank.h"
+
+#define TAG "BleFeed"
+
+// ---------------------------------------------------------------- 可调参数
+
+// 广播里要匹配的关键字（不含结尾的 ":1"，更宽松，兼容设备名/URL 两种广播）
+static const char* kAdvTag = "FISHFEED";
+static const int   kAdvTagLen = 8;
+
+// RSSI 门限：-60 ≈ 10~20cm；想更近改成 -50 / -40（数字越大要求越近）
+static const int   kRssiMin = -60;
+
+// 冷却时间：两次投喂之间至少间隔这么久
+static const int64_t kCooldownUs = 5 * 1000 * 1000LL;   // 5 秒
+
+// ------------------------------------------------------------------------------
+
+static volatile bool s_ready = false;
+static volatile int  s_hits = 0;
+static int64_t s_last_us = 0;
+static uint8_t s_own_addr_type = 0;
+
+static void StartScan();
+
+static int OnDisc(struct ble_gap_event* event, void* arg) {
+    (void)arg;
+    if (event->type != BLE_GAP_EVENT_DISC) {
+        return 0;
+    }
+
+    struct ble_gap_disc_desc* d = &event->disc;
+
+    // RSSI 过滤（d->rssi 是 int8_t，-127 表示未知）
+    if (d->rssi < kRssiMin) {
+        return 0;
+    }
+    if (d->length_data < (uint8_t)kAdvTagLen) {
+        return 0;
+    }
+
+    // 在原始 AD 结构里找明文关键字
+    bool hit = false;
+    const uint8_t* p = d->data;
+    for (int i = 0; i + kAdvTagLen <= (int)d->length_data; i++) {
+        if (memcmp(p + i, kAdvTag, (size_t)kAdvTagLen) == 0) {
+            hit = true;
+            break;
+        }
+    }
+    if (!hit) {
+        return 0;
+    }
+
+    // 冷却：广播 200ms 一次，必须拦住洪水
+    int64_t now = esp_timer_get_time();
+    if (s_last_us != 0 && (now - s_last_us) < kCooldownUs) {
+        return 0;
+    }
+    s_last_us = now;
+    s_hits++;
+
+    ESP_LOGW(TAG, "FISHFEED hit #%d (rssi=%d, adv_len=%d) -> feed",
+             s_hits, (int)d->rssi, (int)d->length_data);
+    FishtankFeed();
+    return 0;
+}
+
+static void StartScan() {
+    struct ble_gap_disc_params params;
+    memset(&params, 0, sizeof(params));
+    params.passive = 1;              // 被动扫描
+    params.itvl = 0x60;              // 60ms（单位 0.625ms）
+    params.window = 0x30;            // 30ms
+    params.filter_duplicates = 0;    // 保留重复包（我们需要持续看到广播）
+    params.filter_policy = 0;
+
+    int rc = ble_gap_disc(s_own_addr_type, BLE_HS_FOREVER, &params, OnDisc, NULL);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_gap_disc failed rc=%d", rc);
+        s_ready = false;
+        return;
+    }
+    s_ready = true;
+    ESP_LOGI(TAG, "scanning: tag=\"%s\" rssi>=%d cooldown=%.0fs",
+             kAdvTag, kRssiMin, (double)(kCooldownUs / 1000000.0));
+}
+
+static void OnSync() {
+    int rc = ble_hs_util_ensure_addr(0);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_hs_util_ensure_addr rc=%d", rc);
+    }
+    rc = ble_hs_id_infer_auto(0, &s_own_addr_type);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_hs_id_infer_auto rc=%d", rc);
+        return;
+    }
+    ESP_LOGI(TAG, "host synced, own_addr_type=%d", s_own_addr_type);
+    StartScan();
+}
+
+static void OnReset(int reason) {
+    ESP_LOGW(TAG, "host reset, reason=%d", reason);
+    s_ready = false;
+}
+
+static void HostTask(void* param) {
+    (void)param;
+    nimble_port_run();                  // 直到 nimble_port_stop()
+    nimble_port_freertos_deinit();
+}
+
+void BleFeedInit() {
+    ESP_LOGI(TAG, "init: before nimble_port_init, free_internal=%u free_psram=%u",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    esp_err_t err = nimble_port_init();
+    ESP_LOGI(TAG, "init: nimble_port_init returned %d", (int)err);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nimble_port_init failed: %d (%s)", err, esp_err_to_name(err));
+        return;
+    }
+    ble_hs_cfg.sync_cb = OnSync;
+    ble_hs_cfg.reset_cb = OnReset;
+    ble_hs_cfg.store_status_cb = nullptr;
+
+    nimble_port_freertos_init(HostTask);
+    ESP_LOGI(TAG, "nimble host task started, free_internal=%u",
+             (unsigned)esp_get_free_heap_size());
+}
+
+bool BleFeedReady() {
+    return s_ready;
+}
+
+int BleFeedHits() {
+    return s_hits;
+}

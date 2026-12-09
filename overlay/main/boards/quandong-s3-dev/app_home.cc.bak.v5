@@ -1,0 +1,210 @@
+// 主界面（复古街机风，320x240）
+//
+// 布局（按「屏幕四边约 20px 触摸不到」设计，可点目标都距边 >=24px）：
+//   y  0..25   状态栏 #1D2B53：左 WIFI / 中 BAT 82% / 右 06/18 14:30
+//   y  26..27  亮绿 2px 分割线 #00FF00
+//   y  32..    大标题 "PRESS START"（白色 + 黑阴影）
+//   y  60..199 中央白框 280x140，圆角 8，边框 #F4D03F，填充 #FDF0D5
+//   框内两张 100x100 像素图：左 鱼缸 右 土豆，上下浮动 ±5px
+//
+// 点鱼缸 -> app=0（切现有鱼缸界面）；点土豆 -> app=1（切小智对话）。
+// 只改视觉，鱼缸/小智的功能逻辑一行都没动。
+
+#include "app_home.h"
+
+#include "ui/ui_images.h"
+
+#include <esp_log.h>
+#include <lvgl.h>
+
+#define TAG "Home"
+
+LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
+
+static const int HM_W = 320;
+static const int HM_H = 240;
+
+static const int STATUS_H = 26;
+static const int PANEL_X = 20;
+static const int PANEL_Y = 60;
+static const int PANEL_W = 280;
+static const int PANEL_H = 140;
+
+// 图片是白框的子对象，坐标相对「内容区」（已扣掉 3px 边框）
+// 内容区 274x134；两张图各按原始尺寸垂直居中，左右边距 21~22px
+static const int ICON_X_FISH = 21;    // 屏 x = 23 + 21 = 44，图 110x86
+static const int ICON_Y_FISH = 24;    // 屏 y = 63 + 24 = 87
+static const int ICON_X_POT = 152;    // 屏 x = 23 + 152 = 175，图 100x100
+static const int ICON_Y_POT = 17;     // 屏 y = 63 + 17 = 80
+static const int FLOAT_AMP = 5;
+
+static lv_obj_t* s_root = nullptr;
+static lv_obj_t* s_img_fish = nullptr;
+static lv_obj_t* s_img_pot = nullptr;
+static lv_anim_t s_anim_fish;
+static lv_anim_t s_anim_pot;
+static lv_obj_t* s_lbl_wifi = nullptr;
+static lv_obj_t* s_lbl_bat = nullptr;
+static lv_obj_t* s_lbl_time = nullptr;
+static HomePickCb s_cb = nullptr;
+static bool s_visible = false;
+
+// ---------------------------------------------------------------- 小工具
+
+static inline lv_color_t Hex(uint32_t c) {
+    return lv_color_hex(c);
+}
+
+static lv_obj_t* Box(lv_obj_t* parent, int x, int y, int w, int h, int radius, uint32_t color) {
+    lv_obj_t* o = lv_obj_create(parent);
+    lv_obj_remove_style_all(o);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_set_style_bg_color(o, Hex(color), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+    return o;
+}
+
+static lv_obj_t* Text(lv_obj_t* parent, const char* s, uint32_t color, int opa) {
+    lv_obj_t* l = lv_label_create(parent);
+    lv_label_set_text(l, s);
+    lv_obj_set_style_text_font(l, &BUILTIN_TEXT_FONT, 0);
+    lv_obj_set_style_text_color(l, Hex(color), 0);
+    lv_obj_set_style_text_opa(l, opa, 0);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_SCROLLABLE);
+    return l;
+}
+
+// ---------------------------------------------------------------- 浮动动画
+
+static void AnimYExec(void* var, int32_t v) {
+    lv_obj_set_y((lv_obj_t*)var, v);
+}
+
+static void StartFloat(lv_anim_t* a, lv_obj_t* obj, int base_y, uint32_t dur) {
+    lv_anim_init(a);
+    lv_anim_set_var(a, obj);
+    lv_anim_set_exec_cb(a, AnimYExec);
+    lv_anim_set_values(a, base_y - FLOAT_AMP, base_y + FLOAT_AMP);
+    lv_anim_set_duration(a, dur);
+    lv_anim_set_playback_duration(a, dur);
+    lv_anim_set_repeat_count(a, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_start(a);
+}
+
+static void StopFloat(void) {
+    if (s_img_fish != nullptr) lv_anim_del(s_img_fish, AnimYExec);
+    if (s_img_pot != nullptr) lv_anim_del(s_img_pot, AnimYExec);
+}
+
+// ---------------------------------------------------------------- 图标
+
+static void IconCb(lv_event_t* e) {
+    int app = (int)(lv_intptr_t)lv_event_get_user_data(e);
+    ESP_LOGI(TAG, "icon clicked: app=%d", app);
+    if (s_cb != nullptr) s_cb(app);
+}
+
+static lv_obj_t* MakeIcon(lv_obj_t* parent, int x, int y, const lv_image_dsc_t* src, int app) {
+    lv_obj_t* img = lv_image_create(parent);
+    lv_image_set_src(img, src);
+    lv_obj_set_pos(img, x, y);
+    lv_obj_clear_flag(img, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(img, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(img, &IconCb, LV_EVENT_CLICKED, (void*)(lv_intptr_t)app);
+    return img;
+}
+
+// ---------------------------------------------------------------- 接口
+
+void HomeInit(HomePickCb cb) {
+    s_cb = cb;
+    if (s_root != nullptr) return;
+
+    s_root = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_root);
+    lv_obj_set_size(s_root, HM_W, HM_H);
+    lv_obj_set_pos(s_root, 0, 0);
+    lv_obj_set_style_bg_color(s_root, Hex(0x2B4B5A), 0);
+    lv_obj_set_style_bg_opa(s_root, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(s_root, LV_OBJ_FLAG_SCROLLABLE);
+
+    // ---- 状态栏 ----
+    lv_obj_t* bar = Box(s_root, 0, 0, HM_W, STATUS_H, 0, 0x1D2B53);
+    s_lbl_wifi = Text(bar, "WIFI", 0xFFFFFF, LV_OPA_COVER);
+    lv_obj_align(s_lbl_wifi, LV_ALIGN_LEFT_MID, 10, 0);
+
+    s_lbl_bat = Text(bar, "BAT 82%", 0xFFFFFF, LV_OPA_COVER);
+    lv_obj_align(s_lbl_bat, LV_ALIGN_CENTER, 0, 0);
+
+    s_lbl_time = Text(bar, "06/18 14:30", 0xFFFFFF, LV_OPA_COVER);
+    lv_obj_align(s_lbl_time, LV_ALIGN_RIGHT_MID, -10, 0);
+
+    // ---- 亮绿分割线 ----
+    Box(s_root, 0, STATUS_H, HM_W, 2, 0, 0x00FF00);
+
+    // ---- 大标题 ----
+    lv_obj_t* title = Text(s_root, "PRESS START", 0xFFFFFF, LV_OPA_COVER);
+    lv_obj_set_style_text_letter_space(title, 2, 0);
+    lv_obj_set_style_shadow_width(title, 3, 0);
+    lv_obj_set_style_shadow_color(title, Hex(0x000000), 0);
+    lv_obj_set_style_shadow_opa(title, LV_OPA_COVER, 0);
+    lv_obj_set_style_shadow_offset_y(title, 3, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 32);
+
+    // ---- 中央白框 ----
+    lv_obj_t* panel = lv_obj_create(s_root);
+    lv_obj_remove_style_all(panel);
+    lv_obj_set_size(panel, PANEL_W, PANEL_H);
+    lv_obj_set_pos(panel, PANEL_X, PANEL_Y);
+    lv_obj_set_style_radius(panel, 8, 0);
+    lv_obj_set_style_bg_color(panel, Hex(0xFCF8ED), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(panel, 3, 0);
+    lv_obj_set_style_border_color(panel, Hex(0xF4D03F), 0);
+    lv_obj_set_style_border_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(panel, 0, 0);
+    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(panel, LV_OBJ_FLAG_CLICKABLE);
+
+    // ---- 两张图片（各按原始尺寸，彩色原图，不做 recolor） ----
+    s_img_fish = MakeIcon(panel, ICON_X_FISH, ICON_Y_FISH, &img_fish_tank, 0);
+    s_img_pot = MakeIcon(panel, ICON_X_POT, ICON_Y_POT, &img_potato, 1);
+
+    // ---- 底部提示 ----
+    lv_obj_t* hint = Text(s_root, "TAP TO START", 0xBFE3D0, LV_OPA_80);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -6);
+
+    lv_obj_add_flag(s_root, LV_OBJ_FLAG_HIDDEN);   // 等状态定时器决定
+    ESP_LOGI(TAG, "init ok v5: panel FCF8ED, outer dark, %dx%d", HM_W, HM_H);
+}
+
+void HomeSetVisible(bool on) {
+    if (s_root == nullptr || on == s_visible) return;
+    s_visible = on;
+    if (on) {
+        lv_obj_clear_flag(s_root, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_root);
+        StartFloat(&s_anim_fish, s_img_fish, ICON_Y_FISH, 1200);
+        StartFloat(&s_anim_pot, s_img_pot, ICON_Y_POT, 1050);
+    } else {
+        StopFloat();
+        lv_obj_add_flag(s_root, LV_OBJ_FLAG_HIDDEN);
+    }
+    ESP_LOGI(TAG, "%s", on ? "show" : "hide");
+}
+
+bool HomeVisible() {
+    return s_visible;
+}
+
+// 可选：外部刷新状态栏文字（电量/时间），传 nullptr 表示该字段不变
+void HomeSetStatus(const char* wifi, const char* bat, const char* when) {
+    if (s_lbl_wifi != nullptr && wifi != nullptr) lv_label_set_text(s_lbl_wifi, wifi);
+    if (s_lbl_bat != nullptr && bat != nullptr) lv_label_set_text(s_lbl_bat, bat);
+    if (s_lbl_time != nullptr && when != nullptr) lv_label_set_text(s_lbl_time, when);
+}
