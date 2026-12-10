@@ -454,21 +454,25 @@ def main():
     else:
         log("sdkconfig.defaults 已含自定义唤醒词配置，跳过")
 
-    # 11b) 【Pico】灵敏度调优：唤醒阈值 15% → 10%（更容易唤醒）
+    # 11b) 【Pico】灵敏度调优：唤醒阈值统一改成 WAKE_TH（数值越小越灵敏）
+    #     v35 = 10 → 误唤醒太多；改成 25 折中（仍需远场可唤醒）
     #     阈值写进 assets/index.json 的 multinet_model.threshold，
     #     所以改这个值必须连 assets 分区一起烧（flash_wake2.py）。
+    WAKE_TH = 25
+    import re
     with open(path_sdk, "r", encoding="utf-8") as f:
         sdk = f.read()
-    if "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=15" in sdk:
-        sdk = sdk.replace("CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=15",
-                          "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=10")
+    m = re.search(r"^CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=(\d+)", sdk, re.M)
+    if not m:
+        log("警告：没找到 CONFIG_CUSTOM_WAKE_WORD_THRESHOLD，请检查")
+    elif int(m.group(1)) == WAKE_TH:
+        log("唤醒阈值已是 %d，跳过" % WAKE_TH)
+    else:
+        old = int(m.group(1))
+        sdk = sdk[:m.start(1)] + str(WAKE_TH) + sdk[m.end(1):]
         with open(path_sdk, "w", encoding="utf-8") as f:
             f.write(sdk)
-        log("sdkconfig.defaults 唤醒阈值 15 → 10")
-    elif "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=10" in sdk:
-        log("唤醒阈值已是 10，跳过")
-    else:
-        log("警告：没找到 CONFIG_CUSTOM_WAKE_WORD_THRESHOLD，请检查")
+        log("sdkconfig.defaults 唤醒阈值 %d → %d" % (old, WAKE_TH))
 
     # 11c) 【Pico】麦克风灵敏度：ES8311 输入增益 30dB → 36dB
     #     （esp_codec_dev_set_in_gain，开启输入时生效；说话小声/离得远也能听到）
